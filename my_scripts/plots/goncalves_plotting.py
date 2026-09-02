@@ -13,6 +13,12 @@ from tdgl.finite_volume.operators import build_triangle_magnetic_field_curl
 # numerical phase noise because the condensate has effectively collapsed.
 MIN_CONDENSATE_DENSITY = 1e-4
 
+# The s-wave component is induced and therefore much weaker than the dominant
+# d-wave condensate.  In this sweep its area-averaged density drops by more
+# than five orders of magnitude between the last superconducting checkpoint
+# and the collapsed state, so this lower cutoff removes only phase noise.
+MIN_S_WAVE_DENSITY_FOR_WINDING = 1e-8
+
 
 def make_paper_mesh(side_length=8.0, spacing=0.2):
     """Return a deterministic, nearly Cartesian 41-by-41 paper mesh.
@@ -103,13 +109,24 @@ def interior_site_mask(mesh, boundary_layers=2):
     return ~excluded
 
 
-def gauge_covariant_winding(solution):
-    """Return signed d-wave phase winding on counterclockwise mesh triangles."""
+def gauge_covariant_winding(solution, component="d"):
+    """Return signed phase winding for one component on mesh triangles.
+
+    Args:
+        solution: Loaded two-component TDGL solution.
+        component: ``"d"`` for the dominant d-wave component or ``"s"`` for
+            the induced s-wave component.
+    """
+    if component not in {"d", "s"}:
+        raise ValueError("component must be 'd' or 's'")
+
     mesh = solution.device.mesh
     triangles = np.asarray(mesh.elements).copy()
     points = mesh.sites[triangles]
-    signed_twice_area = np.cross(
-        points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]
+    edge_1 = points[:, 1] - points[:, 0]
+    edge_2 = points[:, 2] - points[:, 0]
+    signed_twice_area = (
+        edge_1[:, 0] * edge_2[:, 1] - edge_1[:, 1] * edge_2[:, 0]
     )
     clockwise = signed_twice_area < 0
     triangles[clockwise, 1], triangles[clockwise, 2] = (
@@ -128,7 +145,7 @@ def gauge_covariant_winding(solution):
     if data.induced_vector_potential is not None:
         vector_potential = vector_potential + np.asarray(data.induced_vector_potential)
 
-    psi_d = data.psi2
+    psi = data.psi2 if component == "d" else data.psi1
     winding = np.zeros(len(triangles), dtype=int)
     for triangle_index, triangle in enumerate(triangles):
         covariant_circulation = 0.0
@@ -139,7 +156,7 @@ def gauge_covariant_winding(solution):
                 vector_potential[edge_index], edge_mesh.directions[edge_index]
             )
             covariant_circulation += np.angle(
-                np.conjugate(psi_d[i]) * np.exp(-1j * line_integral) * psi_d[j]
+                np.conjugate(psi[i]) * np.exp(-1j * line_integral) * psi[j]
             )
             magnetic_flux += line_integral
         winding[triangle_index] = int(

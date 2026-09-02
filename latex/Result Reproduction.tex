@@ -44,8 +44,8 @@ We reproduce the results in Sec.~VIII using
 $\kappa_D=2$, $\tau_1=8/3$, $\tau_3=16/3$, $\tau_4=2$, $\nu=-2$,
 $\eta_s=2$, and $\eta_v=1$.  The $8\xi_D\times8\xi_D$ film starts from
 $\psi_D=1$, $\psi_S=0$, and $\mathbf B=0$.  The paper sweeps gradually to
-$2.5H_{c2}$. We use $0.1H_{c2}$ steps, which seems to have led to a different path along the branches. 
-different fields. The run is not yet complete.
+$2.5H_{c2}$. We use $0.1H_{c2}$ steps, which seem to follow a different path
+along the branches. The run is not yet complete.
 
 \begin{figure}[H]
     \centering
@@ -56,21 +56,35 @@ different fields. The run is not yet complete.
 \begin{figure}[H]
     \centering
     \includegraphics[width=\linewidth]{images/goncalves_fine_mesh_h_dependence.png}
-    \caption{Field dependence for the finer-mesh attempt.}
+    \caption{Field dependence from the available converged checkpoints of the finer-mesh attempt.}
     \label{fig:goncalves-fine-mesh-field-dependence}
 \end{figure}
 
 \begin{figure}[H]
     \centering
     \includegraphics[width=\linewidth]{images/goncalves_fine_mesh_psi_d_all_states.png}
-    \caption{$|\psi_d|$ for all states in the finer-mesh attempt.}
+    \caption{$|\psi_d|$ for all downloaded states in the finer-mesh attempt; partial states are labeled.}
     \label{fig:goncalves-fine-mesh-psi-d}
 \end{figure}
 
 \begin{figure}[H]
     \centering
+    \includegraphics[width=0.94\linewidth]{images/goncalves_fine_mesh_psi_s_density_all_states.png}
+    \caption{$|\psi_s|^2$ for all downloaded states in the finer-mesh attempt; partial states are labeled.}
+    \label{fig:goncalves-fine-mesh-psi-s-density}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.82\linewidth]{images/goncalves_fine_mesh_psi_s_vortex_count.png}
+    \caption{S-wave vortex number for the available converged checkpoints. We count the total absolute gauge-covariant phase winding of $\psi_s$ on triangles at least two mesh layers from the boundary. States with $\langle|\psi_s|^2\rangle_A<10^{-8}$ are omitted because their phase is numerically undefined.}
+    \label{fig:goncalves-fine-mesh-psi-s-vortex-count}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
     \includegraphics[width=0.9\linewidth]{images/goncalves_ourpath.png}
-    \caption{Our finer-mesh path overlaid on Goncalves et al. Fig.~2.}
+    \caption{Our finer-mesh path overlaid on Goncalves et al. Fig.~2. Solid blue shows the up sweep and dashed cyan the available converged part of the down sweep.}
     \label{fig:goncalves-fine-mesh-our-path}
 \end{figure}
 
