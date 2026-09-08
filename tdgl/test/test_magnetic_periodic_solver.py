@@ -13,6 +13,7 @@ from tdgl.magnetic_periodic.cell import MagneticPeriodicCell
 from tdgl.magnetic_periodic.operators import MagneticPeriodicOperators
 from tdgl.magnetic_periodic.solution import MagneticPeriodicSolution
 from tdgl.magnetic_periodic.solver import (
+    MagneticPeriodicCheckpointInterrupt,
     MagneticPeriodicSolver,
     d_plus_d_prime_free_energy_density,
     magnetic_periodic_virial_applied_field,
@@ -496,6 +497,110 @@ def test_adaptive_retry_replaces_the_cached_factorization(tmp_path):
     assert solver._magnetic_lu is not None
     assert solver._magnetic_lu_dt is not None
     assert 0 < solver._magnetic_lu_dt < 2e-4
+
+
+def test_atomic_restart_matches_uninterrupted_adaptive_solve(tmp_path):
+    cell = make_cell()
+    restart = tmp_path / "solution.resume.h5"
+    identity = {"point": "paper-point-7", "manifest": "abc123"}
+    initial = np.full(cell.shape, 10 + 0j)
+    calls = 0
+
+    def stop_after_two_steps():
+        nonlocal calls
+        calls += 1
+        return calls >= 2
+
+    interrupted_options = make_options(
+        tmp_path / "interrupted.h5",
+        solve_time=5e-4,
+        dt_init=1e-3,
+        dt_max=1e-3,
+        adaptive=True,
+        equilibrium_tolerance=1e9,
+        equilibrium_window=3,
+        equilibrium_min_time=0,
+        save_every=1_000_000,
+    )
+    with pytest.raises(MagneticPeriodicCheckpointInterrupt):
+        solve_magnetic_periodic(
+            cell,
+            interrupted_options,
+            initial_psi_d=initial,
+            restart_file=str(restart),
+            restart_interval_seconds=1e9,
+            restart_identity=identity,
+            stop_requested=stop_after_two_steps,
+        )
+
+    assert restart.is_file()
+    with h5py.File(restart, "r") as checkpoint:
+        assert bool(checkpoint.attrs["complete"])
+        assert checkpoint.attrs["backend"] == "magnetic_periodic_restart"
+        assert checkpoint.attrs["elapsed"] > 0
+        assert checkpoint.attrs["elapsed"] < interrupted_options.solve_time
+        assert len(checkpoint["state/change_history"]) > 0
+    with pytest.raises(IOError, match="incomplete"):
+        MagneticPeriodicSolution.from_hdf5(str(tmp_path / "interrupted.h5"))
+
+    with pytest.raises(RuntimeError, match="identity"):
+        MagneticPeriodicSolver(
+            cell,
+            make_options(
+                tmp_path / "wrong-identity.h5",
+                solve_time=5e-4,
+                dt_init=1e-3,
+                dt_max=1e-3,
+                adaptive=True,
+                equilibrium_tolerance=1e9,
+                equilibrium_window=3,
+                equilibrium_min_time=0,
+                save_every=1_000_000,
+            ),
+            restart_file=str(restart),
+            restart_identity={"point": "different"},
+        )
+
+    resumed = solve_magnetic_periodic(
+        cell,
+        make_options(
+            tmp_path / "resumed.h5",
+            solve_time=5e-4,
+            dt_init=1e-3,
+            dt_max=1e-3,
+            adaptive=True,
+            equilibrium_tolerance=1e9,
+            equilibrium_window=3,
+            equilibrium_min_time=0,
+            save_every=1_000_000,
+        ),
+        restart_file=str(restart),
+        restart_interval_seconds=1e9,
+        restart_identity=identity,
+    )
+    uninterrupted = solve_magnetic_periodic(
+        cell,
+        make_options(
+            tmp_path / "uninterrupted.h5",
+            solve_time=5e-4,
+            dt_init=1e-3,
+            dt_max=1e-3,
+            adaptive=True,
+            equilibrium_tolerance=1e9,
+            equilibrium_window=3,
+            equilibrium_min_time=0,
+            save_every=1_000_000,
+        ),
+        initial_psi_d=initial,
+    )
+
+    assert resumed.final_time == pytest.approx(uninterrupted.final_time)
+    assert resumed.final_step == uninterrupted.final_step
+    assert resumed.psi_d == pytest.approx(uninterrupted.psi_d, abs=2e-13)
+    assert resumed.psi_s == pytest.approx(uninterrupted.psi_s, abs=2e-13)
+    assert resumed.vector_potential == pytest.approx(
+        uninterrupted.vector_potential, abs=2e-13
+    )
 
 
 def test_adaptive_change_history_is_bounded(tmp_path):

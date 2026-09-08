@@ -22,10 +22,15 @@ PRESET="${TDGL_PRESET:-paper}"
 ARRAY_TASKS="${TDGL_ARRAY_TASKS:-256}"
 MAX_CONCURRENT="${TDGL_MAX_CONCURRENT:-256}"
 STORAGE_BUDGET_GB="${TDGL_STORAGE_BUDGET_GB:-15}"
+IMPORT_RESULT_ROOT="${TDGL_IMPORT_RESULT_ROOT:-}"
+IMPORT_MODE="${TDGL_IMPORT_MODE:-copy}"
 RESUME="${TDGL_RESUME:-0}"
 REBUILD_ENV="${TDGL_REBUILD_ENV:-0}"
 TASK_H_RT="${TDGL_TASK_H_RT:-23:30:00}"
 TASK_H_DATA="${TDGL_TASK_H_DATA:-16G}"
+TASK_SOFT_WALL_SECONDS="${TDGL_TASK_SOFT_WALL_SECONDS:-79200}"
+PLAN_H_RT="${TDGL_PLAN_H_RT:-4:00:00}"
+PLAN_H_DATA="${TDGL_PLAN_H_DATA:-8G}"
 AGGREGATE_H_RT="${TDGL_AGGREGATE_H_RT:-4:00:00}"
 AGGREGATE_H_DATA="${TDGL_AGGREGATE_H_DATA:-16G}"
 WORKFLOW_DIR="$REPO_DIR/my_scripts/workflows/hoffman2/zhang_2020"
@@ -114,16 +119,49 @@ if [[ "$RESUME" == "1" && "$REBUILD_ENV" == "1" ]]; then
     echo "Use a new run ID/result directory for a rebuilt dependency stack." >&2
     exit 2
 fi
-if ! is_runtime "$TASK_H_RT" || ! is_runtime "$AGGREGATE_H_RT"; then
+if [[ "$IMPORT_MODE" != "copy" && "$IMPORT_MODE" != "move" ]]; then
+    echo "TDGL_IMPORT_MODE must be copy or move." >&2
+    exit 2
+fi
+if [[ -n "$IMPORT_RESULT_ROOT" ]]; then
+    if [[ "$IMPORT_RESULT_ROOT" != /* ]] || [[ ! -d "$IMPORT_RESULT_ROOT" ]]; then
+        echo "TDGL_IMPORT_RESULT_ROOT must be an existing absolute directory." >&2
+        exit 2
+    fi
+    IMPORT_RESULT_ROOT=$(cd "$IMPORT_RESULT_ROOT" && pwd -P)
+fi
+if ! is_runtime "$TASK_H_RT" || ! is_runtime "$PLAN_H_RT" ||
+    ! is_runtime "$AGGREGATE_H_RT"; then
     echo "Runtime values must use H+:MM:SS with two-digit minutes/seconds." >&2
     exit 2
 fi
-if ! is_memory "$TASK_H_DATA" || ! is_memory "$AGGREGATE_H_DATA"; then
+if [[ ! "$TASK_SOFT_WALL_SECONDS" =~ ^[0-9]+$ ]] ||
+    (( 10#$TASK_SOFT_WALL_SECONDS < 1 )); then
+    echo "TDGL_TASK_SOFT_WALL_SECONDS must be a positive integer." >&2
+    exit 2
+fi
+TASK_SOFT_WALL_SECONDS=$((10#$TASK_SOFT_WALL_SECONDS))
+IFS=: read -r TASK_HOURS TASK_MINUTES TASK_SECONDS <<< "$TASK_H_RT"
+TASK_H_RT_SECONDS=$((10#$TASK_HOURS * 3600 + 10#$TASK_MINUTES * 60 + 10#$TASK_SECONDS))
+IFS=: read -r PLAN_HOURS PLAN_MINUTES PLAN_SECONDS <<< "$PLAN_H_RT"
+PLAN_H_RT_SECONDS=$((10#$PLAN_HOURS * 3600 + 10#$PLAN_MINUTES * 60 + 10#$PLAN_SECONDS))
+IFS=: read -r AGG_HOURS AGG_MINUTES AGG_SECONDS <<< "$AGGREGATE_H_RT"
+AGGREGATE_H_RT_SECONDS=$((10#$AGG_HOURS * 3600 + 10#$AGG_MINUTES * 60 + 10#$AGG_SECONDS))
+if (( TASK_H_RT_SECONDS > 86400 || PLAN_H_RT_SECONDS > 86400 || AGGREGATE_H_RT_SECONDS > 86400 )); then
+    echo "Campus-account jobs cannot request more than 24:00:00." >&2
+    exit 2
+fi
+if (( TASK_SOFT_WALL_SECONDS > TASK_H_RT_SECONDS - 900 )); then
+    echo "TDGL_TASK_SOFT_WALL_SECONDS must leave at least 900 seconds for checkpoint sync." >&2
+    exit 2
+fi
+if ! is_memory "$TASK_H_DATA" || ! is_memory "$PLAN_H_DATA" ||
+    ! is_memory "$AGGREGATE_H_DATA"; then
     echo "Memory values must be positive UGE quantities such as 16G." >&2
     exit 2
 fi
 
-for value in "$REPO_DIR" "$ENV_PREFIX" "$RESULT_ROOT" "$STORAGE_BUDGET_GB"; do
+for value in "$REPO_DIR" "$ENV_PREFIX" "$RESULT_ROOT" "$STORAGE_BUDGET_GB" "$IMPORT_RESULT_ROOT"; do
     if [[ "$value" == *","* ]] || [[ "$value" == *$'\n'* ]]; then
         echo "UGE -v values may not contain commas or newlines: $value" >&2
         exit 2
@@ -204,7 +242,10 @@ if [[ -f "$SUCCESS_MARKER" ]]; then
 fi
 
 COMMON_VARS="TDGL_REPO_DIR=$REPO_DIR,TDGL_ENV_PREFIX=$ENV_PREFIX,TDGL_REBUILD_ENV=$REBUILD_ENV,TDGL_SOURCE_SNAPSHOT=$SOURCE_SNAPSHOT,TDGL_SOURCE_DIGEST=$SOURCE_DIGEST"
-RUN_VARS="$COMMON_VARS,TDGL_RUN_ID=$RUN_ID,TDGL_RESULT_ROOT=$RESULT_ROOT,TDGL_PRESET=$PRESET,TDGL_ARRAY_TASKS=$ARRAY_TASKS,TDGL_STORAGE_BUDGET_GB=$STORAGE_BUDGET_GB,TDGL_RESUME=$RESUME"
+RUN_VARS="$COMMON_VARS,TDGL_RUN_ID=$RUN_ID,TDGL_RESULT_ROOT=$RESULT_ROOT,TDGL_PRESET=$PRESET,TDGL_ARRAY_TASKS=$ARRAY_TASKS,TDGL_STORAGE_BUDGET_GB=$STORAGE_BUDGET_GB,TDGL_TASK_SOFT_WALL_SECONDS=$TASK_SOFT_WALL_SECONDS,TDGL_RESUME=$RESUME"
+if [[ -n "$IMPORT_RESULT_ROOT" ]]; then
+    RUN_VARS="$RUN_VARS,TDGL_IMPORT_RESULT_ROOT=$IMPORT_RESULT_ROOT,TDGL_IMPORT_MODE=$IMPORT_MODE"
+fi
 
 SETUP_JOB=$(
     qsub -terse -N z20_setup -o "$LOG_DIR" -v "$COMMON_VARS" \
@@ -214,6 +255,7 @@ SETUP_JOB_ID="${SETUP_JOB%%.*}"
 
 PLAN_JOB=$(
     qsub -terse -N z20_plan -o "$LOG_DIR" -hold_jid "$SETUP_JOB_ID" \
+        -l "h_rt=$PLAN_H_RT,h_data=$PLAN_H_DATA" \
         -v "$RUN_VARS" "$WORKFLOW_DIR/plan_zhang.uge.sh"
 )
 PLAN_JOB_ID="${PLAN_JOB%%.*}"
@@ -240,6 +282,15 @@ SUBMISSION_RECORD="$LOG_DIR/submission_$(date -u +%Y%m%dT%H%M%SZ)_$$.txt"
         "array_tasks=$ARRAY_TASKS" \
         "max_concurrent=$MAX_CONCURRENT" \
         "storage_budget_gb=$STORAGE_BUDGET_GB" \
+        "plan_h_rt=$PLAN_H_RT" \
+        "plan_h_data=$PLAN_H_DATA" \
+        "task_h_rt=$TASK_H_RT" \
+        "task_h_data=$TASK_H_DATA" \
+        "task_soft_wall_seconds=$TASK_SOFT_WALL_SECONDS" \
+        "aggregate_h_rt=$AGGREGATE_H_RT" \
+        "aggregate_h_data=$AGGREGATE_H_DATA" \
+        "import_result_root=$IMPORT_RESULT_ROOT" \
+        "import_mode=$IMPORT_MODE" \
         "source_digest=$SOURCE_DIGEST" \
         "source_snapshot=$SOURCE_SNAPSHOT" \
         "setup_job=$SETUP_JOB" \

@@ -43,8 +43,10 @@ import json
 import math
 import os
 import signal
+import shutil
 import stat
 import sys
+import time
 import traceback
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -71,6 +73,7 @@ PAPER_GRID_SPACING = 0.1
 DEFAULT_RELAXATION_S = 1.0
 DEFAULT_BETA_EM = 1.0
 DEFAULT_STORAGE_BUDGET_GB = 15.0
+DEFAULT_RESTART_INTERVAL_SECONDS = 900.0
 MAX_UGE_TASKS = 256
 SEED_FAMILIES = ("composite", "chain", "split_core", "skyrmion", "random")
 
@@ -1043,9 +1046,13 @@ def make_solver_options(numerics: dict, output_file: Path, include_screening: bo
         solve_time=float(numerics["solve_time"]),
         dt_init=float(numerics["dt"]),
         dt_max=float(numerics["dt"]),
-        # A fixed accepted step reuses the expensive periodic Maxwell LU.
-        # The paper grid h=0.1 is stable at the selected dt=1e-3.
-        adaptive=False,
+        # Keep the requested paper step as the ceiling, but allow rejected
+        # Euler trials to back off.  Some high-gradient paper seeds violate
+        # the solver's per-step change bound at dt=1e-3; disabling adaptation
+        # makes those branches abort before their first accepted step.
+        adaptive=True,
+        max_solve_retries=10,
+        adaptive_time_step_multiplier=0.25,
         equilibrium_tolerance=numerics["equilibrium_tolerance"],
         equilibrium_window=int(numerics["equilibrium_window"]),
         equilibrium_min_time=float(numerics["equilibrium_min_time"]),
@@ -1178,29 +1185,25 @@ def measure_solution(
 STOP_REQUESTED = False
 STOP_SIGNAL = None
 ACTIVE_TASK_DIRECTORY: Optional[Path] = None
+TASK_DEADLINE_MONOTONIC: Optional[float] = None
 
 
 def request_stop(signum, _frame):
-    """Turn scheduler signals, including inherited-ignored SIGINT, into failure."""
+    """Record a scheduler stop without doing reentrant I/O in a signal handler."""
     global STOP_REQUESTED, STOP_SIGNAL
     STOP_REQUESTED = True
-    STOP_SIGNAL = int(signum)
-    if ACTIVE_TASK_DIRECTORY is not None:
-        _atomic_json(
-            ACTIVE_TASK_DIRECTORY / "_INTERRUPT_REQUESTED.json",
-            {
-                "status": "interrupt_requested",
-                "signal": int(signum),
-                "time": _utc_now(),
-            },
+    if STOP_SIGNAL is None:
+        STOP_SIGNAL = int(signum)
+
+
+def _task_stop_requested() -> bool:
+    return bool(
+        STOP_REQUESTED
+        or (
+            TASK_DEADLINE_MONOTONIC is not None
+            and time.monotonic() >= TASK_DEADLINE_MONOTONIC
         )
-    print(
-        f"Received signal {signum}; stopping the current point. "
-        "Completed points remain resumable.",
-        file=sys.stderr,
-        flush=True,
     )
-    raise KeyboardInterrupt
 
 
 def install_signal_handlers() -> None:
@@ -1220,6 +1223,164 @@ def _load_manifest(root: Path, manifest_path: Optional[Path] = None) -> dict:
     manifest = _read_json(path)
     validate_manifest(manifest)
     return manifest
+
+
+def import_completed_points(
+    output_directory: Union[str, os.PathLike],
+    source_directory: Union[str, os.PathLike],
+    *,
+    move: bool = False,
+    prune_incomplete_source: bool = False,
+) -> dict:
+    """Import fully validated point results from a compatible earlier run."""
+    if prune_incomplete_source and not move:
+        raise ValueError("prune_incomplete_source requires move=True.")
+    destination_input = Path(output_directory).expanduser()
+    source_input = Path(source_directory).expanduser()
+    if destination_input.is_symlink() or source_input.is_symlink():
+        raise RuntimeError("Import run roots must not be symlinks.")
+    destination_root = destination_input.resolve()
+    source_root = source_input.resolve()
+    if destination_root == source_root:
+        raise ValueError("Source and destination runs must be different.")
+    destination_manifest = _load_manifest(destination_root)
+    source_manifest = _load_manifest(source_root)
+    if source_manifest["signature"] != destination_manifest["signature"]:
+        raise RuntimeError("Import source has an incompatible scientific manifest.")
+
+    branches = {
+        branch["branch_id"]: branch for branch in destination_manifest["branches"]
+    }
+    source_tasks = {task["task_id"]: task for task in source_manifest["tasks"]}
+    imported = 0
+    already_present = 0
+    moved = 0
+    pruned_incomplete = 0
+
+    def remove_source_point(point: Path) -> None:
+        _validate_output_directory_path(point, source_root)
+        if point.is_symlink() or not point.is_dir() or point.resolve() != point:
+            raise RuntimeError(f"Refusing to remove unsafe import source: {point}")
+        shutil.rmtree(point)
+
+    for destination_task in destination_manifest["tasks"]:
+        source_task = source_tasks[destination_task["task_id"]]
+        if source_task != destination_task:
+            raise RuntimeError("Import source task layout is incompatible.")
+        for branch_id in destination_task["branch_ids"]:
+            branch = branches[branch_id]
+            if branch["kind"] != "relaxation":
+                continue
+            for point_index, aspect_ratio in enumerate(branch["aspect_ratios"]):
+                relative_point = (
+                    Path(destination_task["relative_directory"])
+                    / "branches"
+                    / branch_id
+                    / "points"
+                    / _point_name(point_index, float(aspect_ratio))
+                )
+                source_point = source_root / relative_point
+                source_result_path = source_point / "result.json"
+                if not source_result_path.is_file() or source_result_path.is_symlink():
+                    if prune_incomplete_source and source_point.exists():
+                        remove_source_point(source_point)
+                        pruned_incomplete += 1
+                    continue
+                source_result = _read_json(source_result_path)
+                if source_result.get("status") != "complete":
+                    if prune_incomplete_source:
+                        remove_source_point(source_point)
+                        pruned_incomplete += 1
+                    continue
+                _validate_aggregate_point(
+                    source_root,
+                    source_manifest,
+                    source_task,
+                    branch,
+                    source_result,
+                    point_index,
+                    float(aspect_ratio),
+                )
+
+                destination_point = destination_root / relative_point
+                if destination_point.exists():
+                    destination_result_path = destination_point / "result.json"
+                    if not destination_result_path.is_file():
+                        raise RuntimeError(
+                            f"Import destination point is incomplete: {destination_point}"
+                        )
+                    destination_result = _read_json(destination_result_path)
+                    _validate_aggregate_point(
+                        destination_root,
+                        destination_manifest,
+                        destination_task,
+                        branch,
+                        destination_result,
+                        point_index,
+                        float(aspect_ratio),
+                    )
+                    already_present += 1
+                    if move:
+                        remove_source_point(source_point)
+                        moved += 1
+                    continue
+
+                destination_point.parent.mkdir(parents=True, exist_ok=True)
+                temporary = destination_point.with_name(
+                    destination_point.name + f".import-{os.getpid()}.tmp"
+                )
+                if temporary.exists() or temporary.is_symlink():
+                    raise RuntimeError(
+                        f"Import temporary path already exists: {temporary}"
+                    )
+                temporary.mkdir()
+                try:
+                    for filename in ("metadata.json", "result.json", "solution.h5"):
+                        source_file = source_point / filename
+                        _require_private_regular_checkpoint(source_file, "import")
+                        if not source_file.is_file():
+                            raise RuntimeError(
+                                f"Completed import point is missing {filename}: {source_point}"
+                            )
+                        shutil.copy2(source_file, temporary / filename)
+                    temporary_result = _read_json(temporary / "result.json")
+                    temporary_result["checkpoint"] = str(relative_point / "solution.h5")
+                    _atomic_json(temporary / "result.json", temporary_result)
+                    os.replace(temporary, destination_point)
+                except BaseException:
+                    if temporary.is_dir() and not temporary.is_symlink():
+                        shutil.rmtree(temporary)
+                    raise
+
+                destination_result = _read_json(destination_point / "result.json")
+                _validate_aggregate_point(
+                    destination_root,
+                    destination_manifest,
+                    destination_task,
+                    branch,
+                    destination_result,
+                    point_index,
+                    float(aspect_ratio),
+                )
+                imported += 1
+                if move:
+                    remove_source_point(source_point)
+                    moved += 1
+
+    summary = {
+        "status": "complete",
+        "source_directory": str(source_root),
+        "destination_directory": str(destination_root),
+        "manifest_signature": destination_manifest["signature"],
+        "mode": "move" if move else "copy",
+        "imported_point_count": imported,
+        "already_present_point_count": already_present,
+        "moved_point_count": moved,
+        "pruned_incomplete_point_count": pruned_incomplete,
+        "completed_utc": _utc_now(),
+    }
+    _atomic_json(destination_root / "import" / "completed_points.json", summary)
+    return summary
 
 
 def _run_analytic_branch(branch: dict, branch_dir: Path) -> dict:
@@ -1456,11 +1617,14 @@ def _run_relaxation_branch(
     previous: Optional[tdgl.MagneticPeriodicSolution] = None
     points = []
     for point_index, aspect_ratio in enumerate(branch["aspect_ratios"]):
-        if STOP_REQUESTED:
-            raise KeyboardInterrupt
+        if _task_stop_requested():
+            raise tdgl.MagneticPeriodicCheckpointInterrupt(
+                "Task stopped safely between numerical points."
+            )
         point_dir = branch_dir / "points" / _point_name(point_index, aspect_ratio)
         _validate_output_directory_path(point_dir, output_root)
         checkpoint = point_dir / "solution.h5"
+        restart_checkpoint = point_dir / "solution.resume.h5"
         point_signature = _digest(
             {
                 "manifest_signature": manifest["signature"],
@@ -1534,6 +1698,11 @@ def _run_relaxation_branch(
                 }
                 if existing_metadata != completed_metadata:
                     _atomic_json(metadata_path, completed_metadata)
+                if restart_checkpoint.exists():
+                    _require_private_regular_checkpoint(
+                        restart_checkpoint, "delete stale restart"
+                    )
+                    restart_checkpoint.unlink()
                 previous = solution
                 points.append(result)
                 continue
@@ -1547,38 +1716,59 @@ def _run_relaxation_branch(
             solution = tdgl.MagneticPeriodicSolution.from_hdf5(str(checkpoint))
             _validate_loaded_checkpoint(solution, cell)
         else:
-            if previous is None:
-                seed = make_seed(
-                    cell,
-                    float(branch["alpha_s"]),
-                    family=branch["seed_family"],
-                    seed_index=int(branch["seed_index"]),
-                    chirality=int(branch["chirality"]),
-                )
-            else:
-                seed = continuation_seed(
-                    previous,
-                    cell,
-                    alpha_s=float(branch["alpha_s"]),
-                    family=branch["seed_family"],
-                    seed_index=int(branch["seed_index"]),
-                    chirality=int(branch["chirality"]),
-                )
             options = make_solver_options(
                 numerics, checkpoint, bool(branch["include_screening"])
             )
-            solution = tdgl.solve_magnetic_periodic(
-                cell,
-                options,
-                initial_psi_s=seed.psi_s,
-                initial_psi_d=seed.psi_d,
-                initial_vector_potential=seed.vector_potential,
-            )
+            restart_identity = {
+                "manifest_signature": manifest["signature"],
+                "point_signature": point_signature,
+                "branch_id": branch["branch_id"],
+                "point_index": int(point_index),
+            }
+            solver_kwargs = {
+                "restart_file": str(restart_checkpoint),
+                "restart_interval_seconds": DEFAULT_RESTART_INTERVAL_SECONDS,
+                "restart_identity": restart_identity,
+                "stop_requested": _task_stop_requested,
+            }
+            if not restart_checkpoint.exists():
+                if previous is None:
+                    seed = make_seed(
+                        cell,
+                        float(branch["alpha_s"]),
+                        family=branch["seed_family"],
+                        seed_index=int(branch["seed_index"]),
+                        chirality=int(branch["chirality"]),
+                    )
+                else:
+                    seed = continuation_seed(
+                        previous,
+                        cell,
+                        alpha_s=float(branch["alpha_s"]),
+                        family=branch["seed_family"],
+                        seed_index=int(branch["seed_index"]),
+                        chirality=int(branch["chirality"]),
+                    )
+                solver_kwargs.update(
+                    initial_psi_s=seed.psi_s,
+                    initial_psi_d=seed.psi_d,
+                    initial_vector_potential=seed.vector_potential,
+                )
+            try:
+                solution = tdgl.solve_magnetic_periodic(cell, options, **solver_kwargs)
+            except tdgl.MagneticPeriodicCheckpointInterrupt:
+                discard_incomplete_checkpoint(checkpoint, discard_unreadable=True)
+                raise
             if Path(solution.path).resolve() != checkpoint.resolve():
                 raise RuntimeError(
                     "Solver selected a non-deterministic checkpoint path: "
                     f"{solution.path}"
                 )
+        if restart_checkpoint.exists():
+            _require_private_regular_checkpoint(
+                restart_checkpoint, "delete completed restart"
+            )
+            restart_checkpoint.unlink()
         _validate_loaded_checkpoint(solution, cell)
         ensure_checkpoint_identity(
             checkpoint,
@@ -1640,9 +1830,10 @@ def run_task(
     task_id: int,
     *,
     manifest_path: Optional[Union[str, os.PathLike]] = None,
+    wall_time_limit_seconds: Optional[float] = None,
 ) -> dict:
     """Run one one-based task record; repeated calls are idempotent."""
-    global ACTIVE_TASK_DIRECTORY, STOP_REQUESTED, STOP_SIGNAL
+    global ACTIVE_TASK_DIRECTORY, STOP_REQUESTED, STOP_SIGNAL, TASK_DEADLINE_MONOTONIC
     root = Path(output_directory).expanduser().resolve()
     explicit = None if manifest_path is None else Path(manifest_path).expanduser()
     manifest = _load_manifest(root, explicit)
@@ -1653,23 +1844,31 @@ def run_task(
         raise RuntimeError("Manifest task IDs are not contiguous and one based.")
     task_dir = root / task["relative_directory"]
     _validate_output_directory_path(task_dir, root)
+    if wall_time_limit_seconds is not None:
+        wall_time_limit_seconds = float(wall_time_limit_seconds)
+        if not math.isfinite(wall_time_limit_seconds) or wall_time_limit_seconds <= 0:
+            raise ValueError("wall_time_limit_seconds must be finite and positive.")
     ACTIVE_TASK_DIRECTORY = task_dir
     STOP_REQUESTED = False
     STOP_SIGNAL = None
+    if wall_time_limit_seconds is None:
+        TASK_DEADLINE_MONOTONIC = None
+    else:
+        TASK_DEADLINE_MONOTONIC = time.monotonic() + wall_time_limit_seconds
     success_path = task_dir / "_SUCCESS.json"
     failed_path = task_dir / "_FAILED.json"
-    if success_path.exists():
-        marker = _read_json(success_path)
-        if marker.get("manifest_signature") != manifest["signature"]:
-            raise RuntimeError(f"Stale success marker: {success_path}")
-        if not task["branch_ids"]:
-            return _read_json(task_dir / "result.json")
-        # Do not trust a scheduler-staged marker by itself.  Re-enter every
-        # branch below so all referenced point checkpoints are revalidated.
-
+    interrupted_path = task_dir / "_INTERRUPTED.json"
     branches = {branch["branch_id"]: branch for branch in manifest["branches"]}
     started = _utc_now()
     try:
+        if success_path.exists():
+            marker = _read_json(success_path)
+            if marker.get("manifest_signature") != manifest["signature"]:
+                raise RuntimeError(f"Stale success marker: {success_path}")
+            if not task["branch_ids"]:
+                return _read_json(task_dir / "result.json")
+            # Do not trust a scheduler-staged marker by itself. Re-enter every
+            # branch below so all referenced point checkpoints are revalidated.
         results = [
             _run_branch(branches[branch_id], task_dir, manifest, root)
             for branch_id in task["branch_ids"]
@@ -1694,10 +1893,13 @@ def run_task(
         )
         if failed_path.exists():
             failed_path.unlink()
+        if interrupted_path.exists():
+            interrupted_path.unlink()
         return result
     except BaseException as exc:
+        interrupted = isinstance(exc, tdgl.MagneticPeriodicCheckpointInterrupt)
         failure = {
-            "status": "failed",
+            "status": "interrupted" if interrupted else "failed",
             "task_id": int(task_id),
             "manifest_signature": manifest["signature"],
             "started_utc": started,
@@ -1710,10 +1912,11 @@ def run_task(
             ),
         }
         _atomic_json(task_dir / "result.json", failure)
-        _atomic_json(failed_path, failure)
+        _atomic_json(interrupted_path if interrupted else failed_path, failure)
         raise
     finally:
         ACTIVE_TASK_DIRECTORY = None
+        TASK_DEADLINE_MONOTONIC = None
 
 
 def run_shard(
@@ -2172,6 +2375,11 @@ def build_parser() -> argparse.ArgumentParser:
     task_parser.add_argument("--task-id", type=int, required=True)
     task_parser.add_argument("--manifest", type=Path)
     task_parser.add_argument(
+        "--wall-time-limit-seconds",
+        type=float,
+        help="Stop safely after this wall time by publishing a restart checkpoint.",
+    )
+    task_parser.add_argument(
         "--resume",
         action="store_true",
         help="Accepted for workflow compatibility; execution is always idempotent.",
@@ -2195,6 +2403,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     aggregate_parser.add_argument("--output-directory", type=Path, required=True)
     aggregate_parser.add_argument("--manifest", type=Path)
+
+    import_parser = subparsers.add_parser(
+        "import-completed",
+        help="Validate and import completed points from a compatible run.",
+    )
+    import_parser.add_argument("--output-directory", type=Path, required=True)
+    import_parser.add_argument("--source-directory", type=Path, required=True)
+    import_parser.add_argument(
+        "--move",
+        action="store_true",
+        help="Remove each source point only after its imported copy validates.",
+    )
+    import_parser.add_argument(
+        "--prune-incomplete-source",
+        action="store_true",
+        help="With --move, remove unusable incomplete source point directories.",
+    )
     return parser
 
 
@@ -2221,11 +2446,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(summary, sort_keys=True))
         return 0
 
-    install_signal_handlers()
     if args.command == "run-task":
-        run_task(args.output_directory, args.task_id, manifest_path=args.manifest)
+        install_signal_handlers()
+        try:
+            run_task(
+                args.output_directory,
+                args.task_id,
+                manifest_path=args.manifest,
+                wall_time_limit_seconds=args.wall_time_limit_seconds,
+            )
+        except tdgl.MagneticPeriodicCheckpointInterrupt as exc:
+            print(f"Resumable task interruption: {exc}", file=sys.stderr)
+            return 75
         return 0
     if args.command == "run-shard":
+        install_signal_handlers()
         run_shard(
             args.output_directory,
             shard_index=args.shard_index,
@@ -2235,6 +2470,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     if args.command == "aggregate":
         aggregate_run(args.output_directory, manifest_path=args.manifest)
+        return 0
+    if args.command == "import-completed":
+        summary = import_completed_points(
+            args.output_directory,
+            args.source_directory,
+            move=args.move,
+            prune_incomplete_source=args.prune_incomplete_source,
+        )
+        print(json.dumps(summary, sort_keys=True))
         return 0
     raise AssertionError(f"Unhandled command {args.command!r}.")
 

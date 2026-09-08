@@ -329,4 +329,75 @@ Note that the caption for figure 2 in the paper is not correct; they seem to hav
     \label{fig:li-fig4-comparison}
 \end{figure}
 
+\clearpage
+\section{Zhang et al., ``Skyrmionic chains and lattices in
+\texorpdfstring{$s+id$}{s+id} superconductors''}
+
+Zhang \textit{et al.} find three vortex regimes as the relative condensate
+strength is varied: a conventional vortex lattice when one component strongly
+dominates, skyrmionic chains at intermediate imbalance, and a skyrmion lattice
+when the two components are comparable.  We target their Figs.~2--7 using the
+paper's fixed cell area $\Omega=1024\xi^2$, $\kappa=4$, and integer fixed-flux
+sectors with magnetic-periodic boundary conditions.  The coefficient mapping
+is $\eta_s=2$, $\eta_v=-1$, $\nu=2\alpha_s$, $\tau_1=8/3$,
+$\tau_3=16/3$, and $\tau_4=4/3$.  The paper-resolution grid has nominal
+spacing $h=0.1\xi$.
+
+The currently synced Hoffman2 snapshot is partial.  It contains 170 completed
+numerical points out of 472 planned points and 156 completed array shards out
+of 256.  Each completed checkpoint is a valid final frame, but only the
+$\alpha_s=0.86$, $m=1$ calculation met the strict equilibrium criterion
+($10^{-6}$ over a 2000-step window).  The other 169 points reached the
+$t=500$ relaxation cap.  We therefore treat their structures and energies as
+provisional metastable results, not as a converged phase diagram.
+
+\subsection{Representative vortex structures}
+
+Figure~\ref{fig:zhang-partial-textures} shows three targeted two-dimensional
+states.  The $d$-dominant $m=1$ result has the conventional composite-vortex
+topology, $Q\simeq0$.  At $\alpha_s=0.71$, the two-flux seed retains a closed
+relative-phase domain wall and integer charge $Q=2$, qualitatively reproducing
+the skyrmionic-chain mechanism.  By contrast, the $\alpha_s=0.86$, $m=2$
+state has relaxed to $Q\simeq0$ by the time cap rather than preserving the
+paper's doubly quantized coreless skyrmion.  Further relaxation and additional
+initial states are therefore needed before claiming reproduction of the
+comparable-condensate skyrmion lattice.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\linewidth]{images/zhang_partial_textures.png}
+    \caption{Representative states from the partial Hoffman2 run.  Columns
+    show the two condensate magnitudes, magnetic induction, and
+    $\cos\theta_{sd}$, where $\theta_{sd}=\arg\psi_s-\arg\psi_d$.  The
+    $\alpha_s=0.71$, $m=2$ state retains a charged relative-phase wall, while
+    the targeted $\alpha_s=0.86$, $m=2$ coreless state has collapsed to
+    $Q\simeq0$.  All three displayed states reached the $t=500$ cap rather
+    than the equilibrium threshold.}
+    \label{fig:zhang-partial-textures}
+\end{figure}
+
+\clearpage
+\subsection{Partial \texorpdfstring{$m=16$}{m=16} aspect-ratio scan}
+
+For the paper's Fig.~7 parameters, $\alpha_s=0.86$ and $m=16$, the synced
+snapshot provides 152 of 339 planned structured and random-start states.  The
+available landscape is visibly metastable: at a given aspect ratio $\gamma$
+the energies depend on the initial condition, and none of these points met the
+equilibrium threshold.  Rounded whole-cell charges are $Q=14$ for 5 states,
+$Q=15$ for 20 states, and $Q=16$ for 127 states.  The lowest currently
+available energy occurs near $\gamma=1.7$, but the incomplete sampling and
+nonconvergence make this only a guide for the resumed run.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.92\linewidth]{images/zhang_partial_figure7_energy.png}
+    \caption{Helmholtz free-energy density of all completed
+    $\alpha_s=0.86$, $m=16$ points in the synced snapshot.  Open symbols are
+    time-capped states, colored by rounded topological charge; the black line
+    is the lowest available energy at each sampled aspect ratio.  It is a
+    partial lower envelope and should not be interpreted as a converged
+    reproduction of Zhang \textit{et al.} Fig.~7.}
+    \label{fig:zhang-partial-figure7-energy}
+\end{figure}
+
 \end{document}

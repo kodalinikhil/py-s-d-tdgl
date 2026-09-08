@@ -58,6 +58,11 @@ atomically rewrites every completed static checkpoint to retain only its final
 frame. Continuation, aggregation, and later field plotting remain supported;
 the discarded initial/history frames are not needed for these equilibrium
 results. The expected clean checkpoint tree is about 4.26 GB (3.97 GiB).
+The nominal relaxation step is capped at `1e-3`; rejected high-gradient seed
+steps may retry at smaller values and then adapt back toward that ceiling.
+While a point is running, the solver atomically publishes an accepted-step
+restart sidecar every 15 minutes. The sidecar includes the fields, adaptive
+step history, and equilibrium-test state required to continue that same point.
 
 The manifest uses a deliberately conservative peak estimate: compacted final
 checkpoints, one two-frame interrupted checkpoint for every numerical array
@@ -70,9 +75,11 @@ excluded from inbound copies and reset before each attempt, so repeated hard
 interruptions cannot accumulate unbounded hidden rsync checkpoint copies.
 Planning fails before any solver starts if the estimate exceeds
 `TDGL_STORAGE_BUDGET_GB`, and aggregation measures the complete shared result
-tree before publishing `_SUCCESS`. An interrupted checkpoint is synchronized
-for failure diagnosis, then discarded before its deterministic replacement is
-started; unusable partial files therefore do not accumulate across resumes.
+tree before publishing `_SUCCESS`. At 22 hours the driver stops itself,
+publishes a restart sidecar, and leaves 90 minutes before the requested
+`h_rt=23:30:00` for synchronization. This stays below the campus resource
+group's 24-hour maximum. Atomic rsync staging and the conservative two-frame
+reserve keep the restart sidecars inside the same 15 GB estimate.
 
 The submission helper prints every UGE job ID, the run ID, result directory,
 log directory, and immutable source digest. Scheduler logs and a checksummed
@@ -104,8 +111,8 @@ driver's completeness check fails and `_SUCCESS` is deliberately absent.
 Every array task runs in job-specific node-local `$TMPDIR` and synchronizes
 only its own task directory back to shared result storage. Advisory `flock`
 locks prevent concurrent submissions from writing the same shard. Signal
-handling forwards `SIGTERM` to the driver, which preserves all completed
-aspect-ratio points, and the wrapper performs a final partial sync. After
+handling forwards `SIGTERM` to the driver, which checkpoints at the next
+accepted numerical step, and the wrapper performs a final partial sync. After
 the held array leaves the queue, aggregation reads the completed shared task
 tree in place; it does not copy hundreds of paper-resolution checkpoints onto
 one node. Resume with the exact run ID, result path, preset, shard count, and
@@ -120,10 +127,11 @@ TDGL_RESUME=1 \
 ```
 
 The complete fixed-range array is resubmitted. Completed task shards and
-completed continuation points are idempotent and return quickly. An
-interrupted in-progress aspect-ratio checkpoint is discarded, then restarted
-from the preceding completed continuation point (or its deterministic initial
-seed); it is not resumed from the interrupted solver frame. Planning always
+completed continuation points are idempotent and return quickly. A corrected
+run resumes an interrupted in-progress point from its last accepted-step
+`solution.resume.h5` sidecar. Its ordinary `solution.h5` remains deliberately
+incomplete until the point finishes and is regenerated from the sidecar.
+Planning always
 re-runs the driver's idempotent plan validation before republishing
 `_PLAN_READY`; a conflicting or corrupt manifest, preset, shard count, or
 source snapshot must fail rather than mix results.
@@ -132,6 +140,28 @@ scientific plan. A resume reuses and verifies the original source snapshot; it
 does not silently adopt current checkout changes. `TDGL_REBUILD_ENV=1` is
 rejected on resume; choose a new run ID and result directory for a rebuilt
 dependency stack. Keep the original `TDGL_STORAGE_BUDGET_GB` value on resume.
+
+Runs created before accepted-step restart support cannot acquire that support
+by setting `TDGL_RESUME=1`, because their immutable source snapshot is retained.
+Create a new run with the corrected checkout and import its fully validated
+completed points during planning:
+
+```bash
+TDGL_RUN_ID=zhang_2020_corrected_YYYYMMDD_HHMMSS \
+TDGL_RESULT_ROOT="$SCRATCH/py-s-d-tdgl/results/zhang_2020/zhang_2020_corrected_YYYYMMDD_HHMMSS" \
+TDGL_IMPORT_RESULT_ROOT=/absolute/path/to/old/run \
+TDGL_IMPORT_MODE=move \
+TDGL_PRESET=paper TDGL_ARRAY_TASKS=256 TDGL_MAX_CONCURRENT=256 \
+TDGL_STORAGE_BUDGET_GB=15 \
+  bash my_scripts/workflows/hoffman2/zhang_2020/submit_zhang.uge.sh
+```
+
+`move` validates each copied point before removing that point from the old run,
+which avoids retaining two copies of completed scientific checkpoints. The
+workflow also prunes the old run's unusable incomplete point directories after
+confirming manifest compatibility; it retains the old logs and manifests for
+diagnosis. Keep that small remainder until the corrected run publishes
+`_SUCCESS`, then remove it.
 
 ## Configuration
 
@@ -150,6 +180,9 @@ The submission helper accepts these environment variables:
 | `TDGL_RESUME` | `0` | Set to `1` to resume an existing result directory |
 | `TDGL_TASK_H_RT` | `23:30:00` | Wall-time request for each array task |
 | `TDGL_TASK_H_DATA` | `16G` | Memory request for each array task |
+| `TDGL_TASK_SOFT_WALL_SECONDS` | `79200` | Orderly solver stop at 22 hours |
+| `TDGL_PLAN_H_RT` | `4:00:00` | Planning/import wall-time request |
+| `TDGL_PLAN_H_DATA` | `8G` | Planning/import memory request |
 | `TDGL_AGGREGATE_H_RT` | `4:00:00` | Wall-time request for aggregation |
 | `TDGL_AGGREGATE_H_DATA` | `16G` | Memory request for aggregation |
 
@@ -168,7 +201,13 @@ python my_scripts/reproductions/reproduce_zhang_et_al_prb101_064501.py \
   --storage-budget-gb 15
 
 python my_scripts/reproductions/reproduce_zhang_et_al_prb101_064501.py \
-  run-task --output-directory OUTPUT --task-id TASK_ID
+  run-task --output-directory OUTPUT --task-id TASK_ID \
+  --wall-time-limit-seconds 79200
+
+python my_scripts/reproductions/reproduce_zhang_et_al_prb101_064501.py \
+  import-completed --output-directory NEW_OUTPUT \
+  --source-directory COMPATIBLE_OLD_OUTPUT --move \
+  --prune-incomplete-source
 
 python my_scripts/reproductions/reproduce_zhang_et_al_prb101_064501.py \
   aggregate --output-directory OUTPUT

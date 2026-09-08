@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import math
 import os
@@ -10,7 +11,7 @@ import tempfile
 import time
 from collections import deque
 from pathlib import Path
-from typing import Callable, Optional, Tuple, Union
+from typing import Callable, Mapping, Optional, Tuple, Union
 
 import h5py
 import numpy as np
@@ -28,6 +29,7 @@ from .solution import (
     HDF5_BACKEND,
     LATEST_HDF5_SCHEMA_VERSION,
     MagneticPeriodicSolution,
+    _cell_from_hdf5,
     component_names_for_model,
     options_to_json,
     write_frame_components,
@@ -37,6 +39,12 @@ logger = logging.getLogger("magnetic_periodic")
 
 
 SUPPORTED_MODELS = (SingleBandModel, SPlusDModel, DPlusDPrimeModel, SPlusSModel)
+RESTART_BACKEND = "magnetic_periodic_restart"
+RESTART_SCHEMA_VERSION = 1
+
+
+class MagneticPeriodicCheckpointInterrupt(RuntimeError):
+    """An orderly stop after publishing a resumable accepted-step state."""
 
 
 def _internal_component_names(model) -> Tuple[str, str]:
@@ -518,6 +526,15 @@ class MagneticPeriodicSolver:
         initial_vector_potential: Optional periodic vector-potential correction.
             The fixed-flux background is carried by the operators and is not
             included in this array.
+        restart_file: Optional accepted-step restart sidecar. If a committed
+            sidecar exists, its validated state replaces all initial fields.
+        restart_interval_seconds: Wall-clock interval between atomic restart
+            sidecar updates.
+        restart_identity: JSON-serializable scientific identity that must match
+            an existing sidecar exactly.
+        stop_requested: Callback polled after accepted steps. A true value
+            publishes a restart sidecar and raises
+            :class:`MagneticPeriodicCheckpointInterrupt`.
     """
 
     def __init__(
@@ -532,6 +549,10 @@ class MagneticPeriodicSolver:
         initial_psi1: Optional[np.ndarray] = None,
         initial_psi2: Optional[np.ndarray] = None,
         initial_vector_potential: Optional[np.ndarray] = None,
+        restart_file: Optional[str] = None,
+        restart_interval_seconds: float = 900.0,
+        restart_identity: Optional[Mapping[str, object]] = None,
+        stop_requested: Optional[Callable[[], bool]] = None,
     ):
         self.cell = cell
         self.options = options
@@ -572,11 +593,35 @@ class MagneticPeriodicSolver:
         self.epsilon = self._evaluate_disorder(disorder_epsilon)
         self.disorder_epsilon = disorder_epsilon
         self.seed_solution = seed_solution
+        self.restart_file = (
+            None if restart_file is None else os.path.abspath(os.fspath(restart_file))
+        )
+        self.restart_interval_seconds = float(restart_interval_seconds)
+        self.restart_identity = dict(restart_identity or {})
+        self.stop_requested = stop_requested
+        self._restart_state = None
+
+        if not math.isfinite(self.restart_interval_seconds) or (
+            self.restart_interval_seconds <= 0
+        ):
+            raise ValueError("restart_interval_seconds must be finite and positive.")
+        if stop_requested is not None and not callable(stop_requested):
+            raise TypeError("stop_requested must be callable or None.")
+        if self.restart_file is not None and options.skip_time:
+            raise ValueError(
+                "Magnetic-periodic restart checkpoints currently require skip_time=0."
+            )
 
         supplied_initial = any(
             value is not None
             for value in (initial_psi_d, initial_psi_s, initial_vector_potential)
         )
+        restarting = self.restart_file is not None and os.path.exists(self.restart_file)
+        if restarting and (seed_solution is not None or supplied_initial):
+            raise ValueError(
+                "An existing restart_file cannot be combined with seed_solution or "
+                "explicit initial fields."
+            )
         if seed_solution is not None and supplied_initial:
             raise ValueError(
                 "seed_solution cannot be combined with explicit initial fields."
@@ -643,6 +688,8 @@ class MagneticPeriodicSolver:
         self._magnetic_lu = None
         self._change_history = deque(maxlen=options.adaptive_window)
         self._tentative_dt = float(options.dt_init)
+        if restarting:
+            self._restart_state = self._load_restart_checkpoint()
         self._validate_state()
 
     def _default_initial_fields(self) -> Tuple[np.ndarray, np.ndarray]:
@@ -784,6 +831,215 @@ class MagneticPeriodicSolver:
             raise ValueError("Initial magnetic-periodic fields must be finite.")
         self.operators.set_vector_potential(self.vector_potential)
         self._validate_flux(self.vector_potential)
+
+    def _normalized_restart_options(self) -> str:
+        """Return restart-compatible options independent of node-local paths."""
+        values = json.loads(options_to_json(self.options))
+        values.pop("output_file", None)
+        return json.dumps(values, sort_keys=True, separators=(",", ":"))
+
+    def _restart_identity_json(self) -> str:
+        try:
+            return json.dumps(
+                self.restart_identity, sort_keys=True, separators=(",", ":")
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("restart_identity must be JSON serializable.") from exc
+
+    @staticmethod
+    def _require_private_restart_file(path: str) -> None:
+        if not os.path.lexists(path):
+            return
+        metadata = os.lstat(path)
+        if not os.path.isfile(path) or os.path.islink(path) or metadata.st_nlink != 1:
+            raise IOError(f"Restart checkpoint must be a private regular file: {path}")
+
+    @staticmethod
+    def _fsync_parent(path: str) -> None:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        descriptor = os.open(os.path.dirname(path), flags)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def _load_restart_checkpoint(self) -> dict:
+        """Load one committed accepted-step state and validate its identity."""
+        path = self.restart_file
+        if path is None:
+            raise AssertionError("No restart checkpoint path was configured.")
+        self._require_private_restart_file(path)
+        required_arrays = {
+            "psi_d": self.cell.shape,
+            "psi_s": self.cell.shape,
+            "vector_potential": (2,) + self.cell.shape,
+            "epsilon": self.cell.shape,
+            "reference_d": self.cell.shape,
+            "reference_s": self.cell.shape,
+            "reference_a": (2,) + self.cell.shape,
+        }
+        with h5py.File(path, "r") as checkpoint:
+            if checkpoint.attrs.get("backend", "") != RESTART_BACKEND:
+                raise IOError(f"Invalid magnetic-periodic restart backend: {path}")
+            if int(checkpoint.attrs.get("schema_version", 0)) != RESTART_SCHEMA_VERSION:
+                raise IOError(f"Unsupported magnetic-periodic restart schema: {path}")
+            if not bool(checkpoint.attrs.get("complete", False)):
+                raise IOError(f"Magnetic-periodic restart was not committed: {path}")
+            if checkpoint.attrs.get("options_json", "") != (
+                self._normalized_restart_options()
+            ):
+                raise RuntimeError("Restart checkpoint solver options do not match.")
+            if (
+                checkpoint.attrs.get("identity_json", "")
+                != self._restart_identity_json()
+            ):
+                raise RuntimeError("Restart checkpoint identity does not match.")
+            if (
+                "cell" not in checkpoint
+                or _cell_from_hdf5(checkpoint["cell"]) != self.cell
+            ):
+                raise RuntimeError("Restart checkpoint cell does not match.")
+            if "state" not in checkpoint:
+                raise IOError("Restart checkpoint has no state group.")
+            state_group = checkpoint["state"]
+            arrays = {}
+            for name, shape in required_arrays.items():
+                if name not in state_group:
+                    raise IOError(f"Restart checkpoint is missing {name!r}.")
+                value = np.asarray(state_group[name])
+                if value.shape != shape or not np.all(np.isfinite(value)):
+                    raise IOError(f"Restart checkpoint has invalid {name!r} data.")
+                arrays[name] = value
+            if not np.allclose(arrays["epsilon"], self.epsilon, rtol=0, atol=1e-13):
+                raise RuntimeError("Restart checkpoint disorder field does not match.")
+            change_history = np.asarray(
+                state_group.get("change_history", np.empty(0)), dtype=float
+            )
+            if (
+                change_history.ndim != 1
+                or len(change_history) > self.options.adaptive_window
+                or not np.all(np.isfinite(change_history))
+                or np.any(change_history < 0)
+            ):
+                raise IOError("Restart checkpoint has invalid adaptive history.")
+            try:
+                equilibrium_state = json.loads(
+                    checkpoint.attrs["equilibrium_state_json"]
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise IOError(
+                    "Restart checkpoint has invalid equilibrium state."
+                ) from exc
+            elapsed = float(checkpoint.attrs.get("elapsed", np.nan))
+            step = int(checkpoint.attrs.get("step", -1))
+            since_check = int(checkpoint.attrs.get("since_check", -1))
+            tentative_dt = float(checkpoint.attrs.get("tentative_dt", np.nan))
+            total_seconds = float(checkpoint.attrs.get("total_seconds", np.nan))
+            if (
+                not math.isfinite(elapsed)
+                or not 0 <= elapsed <= self.options.solve_time
+                or step < 0
+                or not 0 <= since_check <= self.options.equilibrium_window
+                or not math.isfinite(tentative_dt)
+                or not 0 < tentative_dt <= self.options.dt_max
+                or not math.isfinite(total_seconds)
+                or total_seconds < 0
+            ):
+                raise IOError("Restart checkpoint has invalid runtime metadata.")
+
+        self.psi_d = np.array(arrays["psi_d"], dtype=np.complex128, copy=True)
+        self.psi_s = np.array(arrays["psi_s"], dtype=np.complex128, copy=True)
+        self.vector_potential = np.array(
+            arrays["vector_potential"], dtype=float, copy=True
+        )
+        self.epsilon = np.array(arrays["epsilon"], dtype=float, copy=True)
+        self._tentative_dt = tentative_dt
+        self._change_history.clear()
+        self._change_history.extend(change_history.tolist())
+        return {
+            "elapsed": elapsed,
+            "step": step,
+            "since_check": since_check,
+            "equilibrium_state": equilibrium_state,
+            "reference_order": (
+                np.array(arrays["reference_d"], dtype=np.complex128, copy=True),
+                np.array(arrays["reference_s"], dtype=np.complex128, copy=True),
+            ),
+            "reference_a": np.array(arrays["reference_a"], dtype=float, copy=True),
+            "total_seconds": total_seconds,
+        }
+
+    def _write_restart_checkpoint(
+        self,
+        *,
+        elapsed: float,
+        step: int,
+        since_check: int,
+        equilibrium_state: dict,
+        reference_order: Tuple[np.ndarray, np.ndarray],
+        reference_a: np.ndarray,
+        total_seconds: float,
+    ) -> None:
+        """Atomically publish exactly one resumable accepted-step state."""
+        path = self.restart_file
+        if path is None:
+            return
+        parent = os.path.dirname(path)
+        os.makedirs(parent, exist_ok=True)
+        self._require_private_restart_file(path)
+        temporary = f"{path}.{os.getpid()}.tmp"
+        if os.path.lexists(temporary):
+            metadata = os.lstat(temporary)
+            if (
+                not os.path.isfile(temporary)
+                or os.path.islink(temporary)
+                or (metadata.st_nlink != 1)
+            ):
+                raise IOError(f"Unsafe restart temporary path: {temporary}")
+            os.unlink(temporary)
+        try:
+            with h5py.File(temporary, "x") as checkpoint:
+                checkpoint.attrs["backend"] = RESTART_BACKEND
+                checkpoint.attrs["schema_version"] = RESTART_SCHEMA_VERSION
+                checkpoint.attrs["complete"] = False
+                checkpoint.attrs["options_json"] = self._normalized_restart_options()
+                checkpoint.attrs["identity_json"] = self._restart_identity_json()
+                checkpoint.attrs["elapsed"] = float(elapsed)
+                checkpoint.attrs["step"] = int(step)
+                checkpoint.attrs["since_check"] = int(since_check)
+                checkpoint.attrs["tentative_dt"] = float(self._tentative_dt)
+                checkpoint.attrs["total_seconds"] = float(total_seconds)
+                checkpoint.attrs["equilibrium_state_json"] = json.dumps(
+                    equilibrium_state, sort_keys=True, separators=(",", ":")
+                )
+                self.cell.to_hdf5(checkpoint.create_group("cell"))
+                state = checkpoint.create_group("state")
+                state["psi_d"] = self.psi_d
+                state["psi_s"] = self.psi_s
+                state["vector_potential"] = self.vector_potential
+                state["epsilon"] = self.epsilon
+                state["reference_d"] = reference_order[0]
+                state["reference_s"] = reference_order[1]
+                state["reference_a"] = reference_a
+                state["change_history"] = np.asarray(
+                    tuple(self._change_history), dtype=float
+                )
+                checkpoint.attrs["complete"] = True
+                checkpoint.flush()
+            with open(temporary, "rb") as stream:
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            self._fsync_parent(path)
+        except BaseException:
+            if os.path.lexists(temporary):
+                metadata = os.lstat(temporary)
+                if (
+                    os.path.isfile(temporary)
+                    and not os.path.islink(temporary)
+                    and (metadata.st_nlink == 1)
+                ):
+                    os.unlink(temporary)
+            raise
 
     def compute_free_energy_density(
         self,
@@ -1272,13 +1528,18 @@ class MagneticPeriodicSolver:
     def solve(self) -> MagneticPeriodicSolution:
         """Advance the coupled state and return an incrementally saved solution."""
         started = time.perf_counter()
-        self._thermalize()
+        if self._restart_state is None:
+            self._thermalize()
         output_path = self._unique_output_path(self.options.output_file)
-        elapsed = 0.0
-        step = 0
+        elapsed = (
+            0.0
+            if self._restart_state is None
+            else float(self._restart_state["elapsed"])
+        )
+        step = 0 if self._restart_state is None else int(self._restart_state["step"])
         save_index = 0
         supercurrent, normal_current = self._initial_currents()
-        equilibrium_state = dict(
+        default_equilibrium_state = dict(
             equilibrium_reached=False,
             equilibrium_error=np.inf,
             equilibrium_order_parameter_error=np.inf,
@@ -1288,10 +1549,22 @@ class MagneticPeriodicSolver:
             equilibrium_reference_step=0,
             equilibrium_time=np.nan,
         )
-        reference_order = (self.psi_d.copy(), self.psi_s.copy())
-        reference_a = self.vector_potential.copy()
-        since_check = 0
+        if self._restart_state is None:
+            equilibrium_state = default_equilibrium_state
+            reference_order = (self.psi_d.copy(), self.psi_s.copy())
+            reference_a = self.vector_potential.copy()
+            since_check = 0
+            accumulated_seconds = 0.0
+        else:
+            equilibrium_state = dict(self._restart_state["equilibrium_state"])
+            if set(equilibrium_state) != set(default_equilibrium_state):
+                raise IOError("Restart checkpoint equilibrium metadata is incomplete.")
+            reference_order = self._restart_state["reference_order"]
+            reference_a = self._restart_state["reference_a"]
+            since_check = int(self._restart_state["since_check"])
+            accumulated_seconds = float(self._restart_state["total_seconds"])
         last_saved_step = None
+        last_restart_wall = time.perf_counter()
 
         mode = "w" if os.path.exists(output_path) else "x"
         with h5py.File(output_path, mode) as h5file:
@@ -1383,6 +1656,31 @@ class MagneticPeriodicSolver:
                 if finished:
                     break
 
+                stop_now = bool(
+                    self.stop_requested is not None and self.stop_requested()
+                )
+                checkpoint_due = self.restart_file is not None and (
+                    time.perf_counter() - last_restart_wall
+                    >= self.restart_interval_seconds
+                )
+                if checkpoint_due or stop_now:
+                    self._write_restart_checkpoint(
+                        elapsed=elapsed,
+                        step=step,
+                        since_check=since_check,
+                        equilibrium_state=equilibrium_state,
+                        reference_order=reference_order,
+                        reference_a=reference_a,
+                        total_seconds=(
+                            accumulated_seconds + time.perf_counter() - started
+                        ),
+                    )
+                    last_restart_wall = time.perf_counter()
+                if stop_now:
+                    raise MagneticPeriodicCheckpointInterrupt(
+                        "Published an accepted-step restart checkpoint."
+                    )
+
             if step != last_saved_step:
                 if supercurrent is None:
                     self.operators.set_vector_potential(self.vector_potential)
@@ -1400,7 +1698,9 @@ class MagneticPeriodicSolver:
                     normal_current=normal_current,
                     state=frame_state,
                 )
-            h5file.attrs["total_seconds"] = time.perf_counter() - started
+            h5file.attrs["total_seconds"] = (
+                accumulated_seconds + time.perf_counter() - started
+            )
             h5file.attrs["final_step"] = int(step)
             h5file.attrs["final_time"] = float(elapsed)
             h5file.attrs["complete"] = True
@@ -1420,6 +1720,10 @@ def solve_magnetic_periodic(
     initial_psi1: Optional[np.ndarray] = None,
     initial_psi2: Optional[np.ndarray] = None,
     initial_vector_potential: Optional[np.ndarray] = None,
+    restart_file: Optional[str] = None,
+    restart_interval_seconds: float = 900.0,
+    restart_identity: Optional[Mapping[str, object]] = None,
+    stop_requested: Optional[Callable[[], bool]] = None,
 ) -> MagneticPeriodicSolution:
     """Solve any supported TDGL model on a magnetic-periodic rectangle."""
     return MagneticPeriodicSolver(
@@ -1432,10 +1736,15 @@ def solve_magnetic_periodic(
         initial_psi1=initial_psi1,
         initial_psi2=initial_psi2,
         initial_vector_potential=initial_vector_potential,
+        restart_file=restart_file,
+        restart_interval_seconds=restart_interval_seconds,
+        restart_identity=restart_identity,
+        stop_requested=stop_requested,
     ).solve()
 
 
 __all__ = [
+    "MagneticPeriodicCheckpointInterrupt",
     "MagneticPeriodicSolver",
     "d_plus_d_prime_free_energy_density",
     "magnetic_periodic_free_energy_density",

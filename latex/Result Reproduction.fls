@@ -407,6 +407,21 @@ INPUT ./images/li_fig4_reproduction.png
 INPUT ./images/li_fig4_reproduction.png
 INPUT ./images/li_fig4_reproduction.png
 INPUT ./images/li_fig4_reproduction.png
+INPUT ./images/zhang_partial_textures.png
+INPUT ./images/zhang_partial_textures.png
+INPUT ./images/zhang_partial_textures.png
+INPUT ./images/zhang_partial_textures.png
+INPUT ./images/zhang_partial_textures.png
+INPUT /usr/local/texlive/2024/texmf-dist/fonts/tfm/public/cm/cmmib10.tfm
+INPUT /usr/local/texlive/2024/texmf-dist/fonts/tfm/public/cm/cmbsy10.tfm
+INPUT /usr/local/texlive/2024/texmf-dist/fonts/tfm/public/cm/cmex10.tfm
+INPUT /usr/local/texlive/2024/texmf-dist/fonts/tfm/public/amsfonts/symbols/msam10.tfm
+INPUT /usr/local/texlive/2024/texmf-dist/fonts/tfm/public/amsfonts/symbols/msbm10.tfm
+INPUT ./images/zhang_partial_figure7_energy.png
+INPUT ./images/zhang_partial_figure7_energy.png
+INPUT ./images/zhang_partial_figure7_energy.png
+INPUT ./images/zhang_partial_figure7_energy.png
+INPUT ./images/zhang_partial_figure7_energy.png
 INPUT Result Reproduction.aux
 INPUT ./Result Reproduction.out
 INPUT ./Result Reproduction.out

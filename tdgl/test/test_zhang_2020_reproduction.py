@@ -146,11 +146,13 @@ def test_paper_plan_rejects_a_storage_budget_below_its_peak_estimate():
         zhang.build_task_manifest("paper", max_tasks=256, storage_budget_gb=11)
 
 
-def test_solver_options_use_fixed_step_and_initial_final_only(tmp_path):
+def test_solver_options_bound_adaptive_step_and_keep_initial_final_only(tmp_path):
     numerics = zhang.resolved_numerics("paper")
     options = zhang.make_solver_options(numerics, tmp_path / "point.h5", True)
     assert options.dt_init == options.dt_max == pytest.approx(1e-3)
-    assert options.adaptive is False
+    assert options.adaptive is True
+    assert options.max_solve_retries == 10
+    assert options.adaptive_time_step_multiplier == pytest.approx(0.25)
     assert options.include_screening is True
     assert options.terminal_psi is None
     assert options.save_every == 1_000_000_000
@@ -206,6 +208,83 @@ def test_failure_metadata_is_durable(tmp_path, monkeypatch):
     assert failure["status"] == "failed"
     assert failure["error_type"] == "RuntimeError"
     assert not (task_dir / "_SUCCESS.json").exists()
+
+
+def test_orderly_deadline_uses_resumable_interruption_metadata(tmp_path):
+    output = tmp_path / "run"
+    zhang.plan_run(output, preset="smoke", max_tasks=24)
+    manifest = json.loads((output / zhang.MANIFEST_NAME).read_text(encoding="utf-8"))
+    branches = {branch["branch_id"]: branch for branch in manifest["branches"]}
+    task = next(
+        task
+        for task in manifest["tasks"]
+        if task["branch_ids"]
+        and branches[task["branch_ids"][0]]["kind"] == "relaxation"
+    )
+
+    with pytest.raises(tdgl.MagneticPeriodicCheckpointInterrupt):
+        zhang.run_task(output, task["task_id"], wall_time_limit_seconds=1e-9)
+
+    task_dir = output / task["relative_directory"]
+    interruption = json.loads(
+        (task_dir / "_INTERRUPTED.json").read_text(encoding="utf-8")
+    )
+    assert interruption["status"] == "interrupted"
+    assert interruption["error_type"] == "MagneticPeriodicCheckpointInterrupt"
+    assert not (task_dir / "_FAILED.json").exists()
+
+
+def test_compatible_completed_points_can_be_imported_and_moved(tmp_path):
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    zhang.plan_run(source, preset="smoke", max_tasks=24)
+    zhang.plan_run(destination, preset="smoke", max_tasks=24)
+    manifest = json.loads((source / zhang.MANIFEST_NAME).read_text(encoding="utf-8"))
+    branches = {branch["branch_id"]: branch for branch in manifest["branches"]}
+    task = next(
+        task
+        for task in manifest["tasks"]
+        if task["branch_ids"]
+        and branches[task["branch_ids"][0]]["kind"] == "relaxation"
+    )
+    branch = branches[task["branch_ids"][0]]
+    zhang.run_task(source, task["task_id"])
+    unfinished_task = next(
+        candidate
+        for candidate in manifest["tasks"]
+        if candidate["task_id"] != task["task_id"]
+        and candidate["branch_ids"]
+        and branches[candidate["branch_ids"][0]]["kind"] == "relaxation"
+    )
+    unfinished_branch = branches[unfinished_task["branch_ids"][0]]
+    unfinished_point = (
+        source
+        / unfinished_task["relative_directory"]
+        / "branches"
+        / unfinished_branch["branch_id"]
+        / "points"
+        / zhang._point_name(0, unfinished_branch["aspect_ratios"][0])
+    )
+    unfinished_point.mkdir(parents=True)
+    (unfinished_point / "solution.h5").write_bytes(b"unusable old partial")
+
+    summary = zhang.import_completed_points(
+        destination, source, move=True, prune_incomplete_source=True
+    )
+
+    assert summary["imported_point_count"] == len(branch["aspect_ratios"])
+    assert summary["moved_point_count"] == summary["imported_point_count"]
+    assert summary["pruned_incomplete_point_count"] == 1
+    assert not unfinished_point.exists()
+    destination_task = destination / task["relative_directory"]
+    source_task = source / task["relative_directory"]
+    assert len(list(destination_task.glob("branches/*/points/*/result.json"))) == len(
+        branch["aspect_ratios"]
+    )
+    assert not list(source_task.glob("branches/*/points/*/result.json"))
+    result = zhang.run_task(destination, task["task_id"])
+    assert result["status"] == "complete"
+    assert (destination_task / "_SUCCESS.json").is_file()
 
 
 def test_aggregate_rejects_incomplete_array_atomically(tmp_path):

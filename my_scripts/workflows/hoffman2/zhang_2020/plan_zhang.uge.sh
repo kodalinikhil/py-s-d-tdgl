@@ -3,7 +3,7 @@
 # Submit through submit_zhang.uge.sh from the repository root.
 #$ -cwd
 #$ -j y
-#$ -l h_rt=1:00:00,h_data=4G
+#$ -l h_rt=4:00:00,h_data=8G
 #$ -pe shared 1
 
 set -euo pipefail
@@ -18,6 +18,8 @@ RESULT_ROOT="${TDGL_RESULT_ROOT:?TDGL_RESULT_ROOT is required}"
 PRESET="${TDGL_PRESET:-paper}"
 ARRAY_TASKS="${TDGL_ARRAY_TASKS:-256}"
 STORAGE_BUDGET_GB="${TDGL_STORAGE_BUDGET_GB:-15}"
+IMPORT_RESULT_ROOT="${TDGL_IMPORT_RESULT_ROOT:-}"
+IMPORT_MODE="${TDGL_IMPORT_MODE:-copy}"
 SOURCE_SNAPSHOT="${TDGL_SOURCE_SNAPSHOT:?TDGL_SOURCE_SNAPSHOT is required}"
 SOURCE_DIGEST="${TDGL_SOURCE_DIGEST:?TDGL_SOURCE_DIGEST is required}"
 
@@ -143,6 +145,18 @@ cd "$LOCAL_SOURCE"
     --output-directory "$RESULT_ROOT" \
     --max-tasks "$ARRAY_TASKS" \
     --storage-budget-gb "$STORAGE_BUDGET_GB"
+
+if [[ -n "$IMPORT_RESULT_ROOT" ]]; then
+    IMPORT_ARGS=(
+        import-completed
+        --output-directory "$RESULT_ROOT"
+        --source-directory "$IMPORT_RESULT_ROOT"
+    )
+    if [[ "$IMPORT_MODE" == "move" ]]; then
+        IMPORT_ARGS+=(--move --prune-incomplete-source)
+    fi
+    "$ENV_PREFIX/bin/python" "$DRIVER" "${IMPORT_ARGS[@]}"
+fi
 
 {
     printf '%s\n' \

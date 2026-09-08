@@ -8,6 +8,7 @@ from .em import ureg
 from .fluxoid import Fluxoid, make_fluxoid_polygons
 from .magnetic_periodic import (
     MagneticPeriodicCell,
+    MagneticPeriodicCheckpointInterrupt,
     MagneticPeriodicFrame,
     MagneticPeriodicOperators,
     MagneticPeriodicSolution,

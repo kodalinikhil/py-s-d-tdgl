@@ -1,5 +1,5 @@
 # Fdb version 4
-["pdflatex"] 1787972132.52194 "Result Reproduction.tex" "Result Reproduction.pdf" "Result Reproduction" 1787972148.52896 0
+["pdflatex"] 1788795400.81791 "Result Reproduction.tex" "Result Reproduction.pdf" "Result Reproduction" 1788795417.98441 0
   "/usr/local/texlive/2024/texmf-dist/fonts/map/fontname/texfonts.map" 1577235249 3524 cb3e574dea2d1052e39280babc910dc8 ""
   "/usr/local/texlive/2024/texmf-dist/fonts/tfm/public/amsfonts/cmextra/cmbsy6.tfm" 1246382020 1124 14ccf5552bc7f77ca02a8a402bea8bfb ""
   "/usr/local/texlive/2024/texmf-dist/fonts/tfm/public/amsfonts/cmextra/cmbsy7.tfm" 1246382020 1120 7f9f170e8aa57527ad6c49feafd45d54 ""
@@ -144,9 +144,9 @@
   "/usr/local/texlive/2024/texmf-var/fonts/map/pdftex/updmap/pdftex.map" 1720504849.66432 5467645 128b85b7cde5f5edc5cb7f1dd7ff8736 ""
   "/usr/local/texlive/2024/texmf-var/web2c/pdftex/pdflatex.fmt" 1720503983 8221448 176a99cf5018cad16f67fd57849ae200 ""
   "/usr/local/texlive/2024/texmf.cnf" 1710266656 577 e590dabc9e28c5b61546e15f63eebcdf ""
-  "Result Reproduction.aux" 1787972148.35833 11232 9cfd4b2954d717f1ba3b9db27ec3aca4 "pdflatex"
-  "Result Reproduction.out" 1787972148.36035 4300 c885a7f620c0d9446b0786e48a9b04b4 "pdflatex"
-  "Result Reproduction.tex" 1787971905.64485 12740 7a793e2eefe9a5a032e91c5b8929c11b ""
+  "Result Reproduction.aux" 1788795417.80999 13677 cda7f64686bb4479f965a869c2fce108 "pdflatex"
+  "Result Reproduction.out" 1788795417.81226 5172 d0ead91a003a91bb6cf49107b1180d64 "pdflatex"
+  "Result Reproduction.tex" 1788795331.61968 16581 b9662fbe075ecbd0050868a70a3ecdca ""
   "custom.sty" 1639364346 10254 4752b897f0c7285990e1076ddd92ca1b ""
   "images/Babaev_fig1.png" 1787030071.23894 226194 92cbc71cd91e1c4d29d9a5ead5cebc46 ""
   "images/Babaev_fig4.png" 1787030012.89629 216600 2e19aa336253ab8d5f5a676b33f96f8e ""
@@ -176,6 +176,8 @@
   "images/xurenting_fig2.png" 1785778314.63399 72181 b2e2ddaca2d0af43373afbb2a6d868cb ""
   "images/xurenting_fig3.png" 1785778194.66404 134327 51e7342d4a5c87d6795e6035a6ad45e0 ""
   "images/xurenting_fig4.png" 1785778226.55505 183111 84b09c74dc8d9129a533fbfc1a69ff01 ""
+  "images/zhang_partial_figure7_energy.png" 1788795094.19405 238689 e2e5fe75252c64de8d23dacafabc3394 ""
+  "images/zhang_partial_textures.png" 1788795093.8944 804291 9edd955db87807873d77b9ebe22f0e19 ""
   (generated)
   "Result Reproduction.aux"
   "Result Reproduction.log"

@@ -4,6 +4,7 @@ from .cell import MagneticPeriodicCell
 from .operators import MagneticPeriodicOperators
 from .solution import MagneticPeriodicFrame, MagneticPeriodicSolution
 from .solver import (
+    MagneticPeriodicCheckpointInterrupt,
     MagneticPeriodicSolver,
     d_plus_d_prime_free_energy_density,
     magnetic_periodic_free_energy_density,
@@ -26,6 +27,7 @@ from .topology import (
 
 __all__ = [
     "MagneticPeriodicCell",
+    "MagneticPeriodicCheckpointInterrupt",
     "MagneticPeriodicFrame",
     "MagneticPeriodicOperators",
     "MagneticPeriodicSolution",

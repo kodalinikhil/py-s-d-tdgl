@@ -21,6 +21,7 @@ PRESET="${TDGL_PRESET:-paper}"
 ARRAY_TASKS="${TDGL_ARRAY_TASKS:-256}"
 STORAGE_BUDGET_GB="${TDGL_STORAGE_BUDGET_GB:-15}"
 RESUME="${TDGL_RESUME:-0}"
+TASK_SOFT_WALL_SECONDS="${TDGL_TASK_SOFT_WALL_SECONDS:-79200}"
 SOURCE_SNAPSHOT="${TDGL_SOURCE_SNAPSHOT:?TDGL_SOURCE_SNAPSHOT is required}"
 SOURCE_DIGEST="${TDGL_SOURCE_DIGEST:?TDGL_SOURCE_DIGEST is required}"
 
@@ -28,6 +29,12 @@ if [[ "$RESUME" != "0" && "$RESUME" != "1" ]]; then
     echo "TDGL_RESUME must be 0 or 1, not: $RESUME" >&2
     exit 2
 fi
+if [[ ! "$TASK_SOFT_WALL_SECONDS" =~ ^[0-9]+$ ]] ||
+    (( 10#$TASK_SOFT_WALL_SECONDS < 1 )); then
+    echo "TDGL_TASK_SOFT_WALL_SECONDS must be a positive integer." >&2
+    exit 2
+fi
+TASK_SOFT_WALL_SECONDS=$((10#$TASK_SOFT_WALL_SECONDS))
 if [[ ! "$ARRAY_TASKS" =~ ^[0-9]+$ ]]; then
     echo "TDGL_ARRAY_TASKS must be an integer in 1..256, not: $ARRAY_TASKS" >&2
     exit 2
@@ -262,6 +269,7 @@ sync_task() {
     reset_shared_partial_dir || return
     if rsync -a --safe-links --partial --partial-dir="$SHARED_PARTIAL_DIR" \
         --exclude='_SUCCESS.json' --exclude='*.compact.tmp' \
+        --exclude='*.resume.h5.*.tmp' \
         --exclude='/.tdgl-rsync-partial/***' \
         "$LOCAL_TASK_DIR/" "$SHARED_TASK_DIR/"; then
         clear_shared_partial_dir
@@ -279,6 +287,7 @@ sync_task_with_checksums() {
     if rsync -a --safe-links --checksum --partial --partial-dir="$SHARED_PARTIAL_DIR" \
         --delete --max-delete=16 \
         --exclude='_SUCCESS.json' --exclude='*.compact.tmp' \
+        --exclude='*.resume.h5.*.tmp' \
         --exclude='/.tdgl-rsync-partial/***' \
         "$LOCAL_TASK_DIR/" "$SHARED_TASK_DIR/"; then
         clear_shared_partial_dir
@@ -340,6 +349,7 @@ echo "run_id=$RUN_ID"
 echo "preset=$PRESET"
 echo "task=$TASK_ID/$ARRAY_TASKS"
 echo "storage_budget_gb=$STORAGE_BUDGET_GB"
+echo "soft_wall_seconds=$TASK_SOFT_WALL_SECONDS"
 echo "source_digest=$SOURCE_DIGEST"
 echo "node_local_work=$WORK_OUTPUT"
 echo "results=$RESULT_ROOT/tasks/$TASK_BASENAME"
@@ -348,7 +358,8 @@ date
 cd "$LOCAL_SOURCE"
 "$ENV_PREFIX/bin/python" "$DRIVER" run-task \
     --output-directory "$WORK_OUTPUT" \
-    --task-id "$TASK_ID" &
+    --task-id "$TASK_ID" \
+    --wall-time-limit-seconds "$TASK_SOFT_WALL_SECONDS" &
 SIMULATION_PID=$!
 
 set +e
