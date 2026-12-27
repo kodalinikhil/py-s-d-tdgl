@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 1 ]] || exit 2
+case "$1" in check|upload|stage|submit-held|release|prepare-return|fetch) ;; *) exit 2;; esac
+here=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+repo=$(cd -P -- "$here/../../.." && pwd -P)
+py="${HOFFMAN_STAGE_PYTHON:-$repo/.venv/bin/python}"
+root="$here/__RELEASE__"
+"$py" -I -B -c 'from pathlib import Path; import sys,hashlib; p=Path(sys.argv[1]); sys.exit(0 if not p.is_symlink() and hashlib.sha256(p.read_bytes()).hexdigest()==sys.argv[2] else "Launcher checksum differs")' "$root/launch.py" "__LAUNCH__"
+export RSYNC_RSH="${RSYNC_RSH:-ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6}"
+log=$(mktemp "$here/$1.log.XXXXXXXX")
+"$py" -I -B "$root/launch.py" "$1" "$root" --pin __PIN__ 2>&1 | tee "$log"

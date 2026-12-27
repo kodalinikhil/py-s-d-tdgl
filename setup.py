@@ -31,6 +31,7 @@ setup(
         "pint",
         "scipy",
         "shapely",
+        "threadpoolctl",
         "tqdm",
     ],
     extras_require={

@@ -4,3 +4,4 @@ build-backend = "setuptools.build_meta"
 
 [tool.pytest.ini_options]
 testpaths = ["tdgl/test"]
+markers = ["cuda: requires a real CUDA device and CuPy"]
